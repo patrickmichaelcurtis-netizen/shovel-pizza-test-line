@@ -257,6 +257,7 @@ async function start() {
 
   http.createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/health') return res.writeHead(200).end('ok');
+    if (req.method === 'GET' && req.url === '/version') return res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'}).end('phone-flow-2026-12-28-v2');
     if(req.method==='GET'&&req.url==='/test-orders'){if(!authorizedBridge(req))return res.writeHead(403,{'Cache-Control':'no-store'}).end();prune();return res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify({orders:[...testOrders.values()]}));}
     if (req.method !== 'POST' || req.url !== '/webhook') return res.writeHead(404).end();
     let event;
