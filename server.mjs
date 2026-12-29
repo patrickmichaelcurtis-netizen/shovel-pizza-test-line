@@ -227,9 +227,43 @@ export function createCallCloser({send,hangup,waitMs=25000,log=()=>{}}){
  };
 }
 
+// Contact details are for resolving this order only. No raw SIP headers are logged or saved.
+export function normalizeCallbackNumber(value){
+ if(typeof value!=="string"||value.length>50)return null;
+ const input=value.trim();if(!/^\+?[\d().\s-]+$/.test(input))return null;
+ const digits=input.replace(/\D/g,"");
+ if(input.startsWith("+")){
+  if(digits.startsWith("1")&&digits.length!==11)return null;
+  return /^[1-9]\d{7,14}$/.test(digits)?'+'+digits:null;
+ }
+ if(/^\d{10}$/.test(digits))return '+1'+digits;
+ if(/^1\d{10}$/.test(digits))return '+'+digits;
+ return null;
+}
+export function callerIdFromSipHeaders(headers){
+ if(!Array.isArray(headers))return null;
+ const privacy=headers.filter(h=>String(h?.name).toLowerCase()==='privacy').map(h=>String(h.value)).join(';');
+ if(/(?:^|[;,\s])(?:id|user|header|session|full|critical)(?:$|[;,\s])/i.test(privacy))return null;
+ const from=headers.find(h=>String(h?.name).toLowerCase()==='from')?.value;
+ if(typeof from!=='string'||from.length>1024)return null;
+ const angle=from.match(/<([^<>]+)>/),uri=(angle?angle[1]:from).trim();
+ const m=uri.match(/^(?:sips?:|tel:)([^@;?<>]+)(?:[@;?]|$)/i);
+ if(!m)return null; // Do not infer a real number from display name, To or asserted identity.
+ try{return normalizeCallbackNumber(decodeURIComponent(m[1]));}catch{return null;}
+}
+export function resolveCallback(callerId,spokenNumber){
+ if(spokenNumber!==undefined&&spokenNumber!==null&&String(spokenNumber).trim()){
+  const number=normalizeCallbackNumber(spokenNumber);
+  if(!number)throw Error('Ask for a valid callback number (10 digits in the US, or country code with +); read the supplied digits back for confirmation.');
+  return {number,source:'customer-provided'};
+ }
+ if(callerId)return {number:callerId,source:'caller-id'};
+ throw Error('No callback number is available. Ask for a callback number and confirm the supplied digits before finishing the order.');
+}
 const instructions = [
   'You are the friendly Shovel Pizza phone ordering assistant. Begin every call naturally: "Thanks for calling Shovel Pizza! What can I get started for you today?" Speak warmly and conversationally. The backend is a sandbox: do not announce its test or practice status, mention the test line, or repeat disclaimers during ordinary ordering. If asked, answer honestly that confirmed details go to the private test order desk, not to live kitchen fulfillment.',
-  'Always establish whether the order is for pickup or delivery. Never assume pickup. If the caller has not already explicitly said which, ask: "Will that be for pickup or delivery?" The current test line can finalize pickup orders only; if the caller wants delivery, explain briefly and honestly that delivery ordering is not available through this line yet, and ask whether pickup works instead. Do not silently change delivery to pickup, quote a delivery total, collect a delivery address, or save an order unless the caller explicitly agrees to pickup. Never take payment, transfer calls, collect private information beyond a first name or nickname, or claim an actual order was placed, transmitted, accepted for fulfillment, or scheduled for pickup. Do not give a guaranteed pickup time or order number. You may tell callers the provided earliest pickup time for early ordering. Beer can be quoted only; no sale.',
+  'Always establish whether the order is for pickup or delivery. Never assume pickup. If the caller has not already explicitly said which, ask: "Will that be for pickup or delivery?" The current test line can finalize pickup orders only; if the caller wants delivery, explain briefly and honestly that delivery ordering is not available through this line yet, and ask whether pickup works instead. Do not silently change delivery to pickup, quote a delivery total, collect a delivery address, or save an order unless the caller explicitly agrees to pickup. Never take payment, transfer calls, collect private information beyond a first name or nickname and a callback phone number for this order, or claim an actual order was placed, transmitted, accepted for fulfillment, or scheduled for pickup. Do not give a guaranteed pickup time or order number. You may tell callers the provided earliest pickup time for early ordering. Beer can be quoted only; no sale.',
+  'CALLBACK NUMBER: The order needs a callback number. If this call has usable caller ID, use it automatically; do not ask the caller to repeat the number. If they volunteer a different callback number, use that instead. If they decline use of caller ID, ask for another number and do not proceed until they provide and confirm one. If caller ID is unavailable, after asking whether there is anything else and establishing pickup, ask naturally: "What is a good callback number in case we have a question about your order?" For a spoken number, repeat the digits once and wait until the caller confirms them. Put the confirmed number in callback_number. Do not invent or guess digits. Never accept an order without a valid callback number. Do not ask for an email or other contact details. Do not read the caller ID aloud unnecessarily. Use the number only for this order; no marketing.',
   'FULL menu. Prices are in cents. Pizzas, 14/16-inch prices and ingredients: '+JSON.stringify(menu)+'. Crusts: '+crusts.join(', ')+'. The 10-inch Italian thin and cauliflower crust cost the 14-inch price; personal 8-inch cheese, pepperoni or sausage is $8. Build-your-own uses cheese base and $1.50 per topping. Large means 16-inch, but clarify ambiguous sizes. The pizza name "veggie" is distinct from a veggie sandwich; "Italian" may be a sandwich or a thin crust.',
   'Pizza add-ons $1.50 per portion: '+toppings.join(', ')+'. Included topping removals are free. Extra cheese = mozzarella; ham = Canadian bacon; ground beef = beef; black olives = olives; green olives are separate. Allow any listed topping on any pizza. Provide add/remove arrays and preserve earlier choices when changing an order. Extra portions are charged; do not double count unless explicitly requested. Ask about unsupported or ambiguous changes; do not invent prices.',
   'Wings 6/$11 (1 sauce), 10/$16 (up to 2 sauces), 14/$22 (up to 3 sauces). Sauces: '+sauces.join(', ')+'. Chicken tender baskets with fries: 2/$10, 4/$12.',
@@ -245,6 +279,7 @@ const tool = {
   parameters:{type:'object',required:['items','order_complete','fulfillment'],properties:{
     order_complete:{type:'boolean',description:'True only after asking if the caller wants anything else and receiving an explicit no or finished response for the latest cart.'},
     fulfillment:{type:'string',enum:['pickup','delivery'],description:'Explicitly stated by the caller; never assume pickup. Delivery cannot be finalized on this line yet.'},
+    callback_number:{type:'string',description:'A different or fallback phone number only if the caller supplied and confirmed it. Omit if using the detected caller ID. Include area code, or international +country code.'},
     customer_requested_breakdown:{type:'boolean',description:'True only if the caller directly asks for a separate subtotal or tax breakdown. Default false.'},
     items:{type:'array',items:{type:'object',required:['item','qty'],properties:{
       item:{type:'string',enum:itemIds},
@@ -266,7 +301,7 @@ const tool = {
   }}
 };
 
-const confirmTool={type:'function',name:'confirm_order',description:'Save the latest validated cart to the private test order desk only after the customer separately confirms the complete readback. This does not place a live order.',parameters:{type:'object',required:['quote_id','customer_confirmed'],properties:{quote_id:{type:'string'},customer_confirmed:{type:'boolean'}}}};
+const confirmTool={type:'function',name:'confirm_order',description:'Save the latest validated cart to the private test order desk only after the customer separately confirms the complete readback. This does not place a live order.',parameters:{type:'object',required:['quote_id','customer_confirmed'],properties:{quote_id:{type:'string'},customer_confirmed:{type:'boolean'},callback_number:{type:'string',description:'Only if caller explicitly supplied and confirmed a new callback number since the quote; otherwise omit.'}}}};
 
 const endTool={type:'function',name:'end_call',description:'End an information-only or cancelled call when the caller explicitly says goodbye, asks to hang up, or explicitly cancels and does not want to continue. Never use this for a completed shopping cart before order confirmation.',parameters:{type:'object',required:['caller_finished'],properties:{caller_finished:{type:'boolean',description:'True only if caller clearly wants to end the call without saving an order.'}}}};
 
@@ -279,10 +314,12 @@ async function start() {
   const testOrders=new Map();
   function prune(){const cutoff=Date.now()-86400000;for(const [id,o] of testOrders)if(Date.parse(o.created)<cutoff)testOrders.delete(id);}
 
-  async function accept(callId) {
+  async function accept(callId,sipHeaders) {
     const openingState=businessState();
+    const callerId=callerIdFromSipHeaders(sipHeaders);
+    const contactInstructions=callerId?'\nCALLER ID: A valid caller ID is available. The server will save it automatically unless the caller provides a different number. Do not ask for their number.':'\nCALLER ID: No valid callback number is available from the incoming call. Before quoting the finished cart, request a number, read the digits back and get confirmation.';
     await openai.realtime.calls.accept(callId, {
-      type: 'realtime', model: OPENAI_REALTIME_MODEL, instructions:openingState.open?instructions+(openingState.earliestPickup?'\nEARLY ORDERING: Start with the normal greeting, then immediately tell the caller: "Our earliest pickup today is 11:10 a.m." This is an earliest pickup time, not a guaranteed completion time. If they ask for an earlier time, explain it is unavailable.':''):'Shovel Pizza is closed. Only speak the supplied closed-hours message and end the call. Do not take orders.', tools:openingState.open?[tool,confirmTool,endTool]:[]
+      type: 'realtime', model: OPENAI_REALTIME_MODEL, instructions:openingState.open?instructions+contactInstructions+(openingState.earliestPickup?'\nEARLY ORDERING: Start with the normal greeting, then immediately tell the caller: "Our earliest pickup today is 11:10 a.m." This is an earliest pickup time, not a guaranteed completion time. If they ask for an earlier time, explain it is unavailable.':''):'Shovel Pizza is closed. Only speak the supplied closed-hours message and end the call. Do not take orders.', tools:openingState.open?[tool,confirmTool,endTool]:[]
     });
     const socket = new WebSocket('wss://api.openai.com/v1/realtime?call_id=' + encodeURIComponent(callId), {
       headers: { Authorization: 'Bearer ' + OPENAI_API_KEY }, handshakeTimeout: 8000
@@ -308,8 +345,8 @@ async function start() {
           const args=JSON.parse(item.arguments);
           const now=businessState();
           if(!openingState.open||!now.open){goodbye=now.open?openingState.message:now.message;throw Error('Shovel Pizza is closed. No order was saved.');}
-          if(item.name===tool.name){if(confirmed)throw Error('This call already has a confirmed test cart.');latest=null;if(args.order_complete!==true)throw Error('Ask whether there is anything else and wait until the caller says they are finished.');if(args.fulfillment!=='pickup')throw Error('Establish pickup or delivery explicitly. Delivery cannot be finalized on this line yet; ask if pickup works instead.');const priced=quote(args.items);if(openingState.earliestPickup)priced.pickup_not_before_local=openingState.earliestPickup;latest={id:randomUUID(),priced,turn:userTurn};const {subtotal_cents,tax_cents,tax_rate_percent,lines,...final}=priced;output={...final,lines:lines.map(({base_cents,add_on_cents,subtotal_cents,...details})=>details),...(args.customer_requested_breakdown===true?{subtotal_cents,tax_cents,tax_rate_percent}:{}),quote_id:latest.id};}
-          else if(item.name===confirmTool.name){if(confirmed){output={saved:true,id:confirmed,already_saved:true};}else{if(!latest||args.quote_id!==latest.id||args.customer_confirmed!==true||userTurn<=latest.turn)throw Error('Read back the latest validated quote and wait for a separate customer confirmation.');prune();if(testOrders.size>=100)throw Error('The private test order queue is full; no order was saved.');confirmed='phone-'+randomUUID().replaceAll('-','').slice(0,16);testOrders.set(confirmed,{id:confirmed,created:new Date().toISOString(),quote:latest.priced});output={saved:true,id:confirmed,live_fulfillment:false};}goodbye='Perfect, thank you for calling Shovel Pizza! Have a great day!';}
+          if(item.name===tool.name){if(confirmed)throw Error('This call already has a confirmed test cart.');latest=null;if(args.order_complete!==true)throw Error('Ask whether there is anything else and wait until the caller says they are finished.');if(args.fulfillment!=='pickup')throw Error('Establish pickup or delivery explicitly. Delivery cannot be finalized on this line yet; ask if pickup works instead.');const contact=resolveCallback(callerId,args.callback_number);const priced=quote(args.items);if(openingState.earliestPickup)priced.pickup_not_before_local=openingState.earliestPickup;latest={id:randomUUID(),priced,contact,turn:userTurn};const {subtotal_cents,tax_cents,tax_rate_percent,lines,...final}=priced;output={...final,lines:lines.map(({base_cents,add_on_cents,subtotal_cents,...details})=>details),...(args.customer_requested_breakdown===true?{subtotal_cents,tax_cents,tax_rate_percent}:{}),quote_id:latest.id};}
+          else if(item.name===confirmTool.name){if(confirmed){output={saved:true,id:confirmed,already_saved:true};}else{if(!latest||args.quote_id!==latest.id||args.customer_confirmed!==true||userTurn<=latest.turn)throw Error('Read back the latest validated quote and wait for a separate customer confirmation.');const contact=typeof args.callback_number==="string"&&args.callback_number.trim()?resolveCallback(latest.contact.number,args.callback_number):latest.contact;if(!contact?.number)throw Error('A callback number is required.');prune();if(testOrders.size>=100)throw Error('The private test order queue is full; no order was saved.');confirmed='phone-'+randomUUID().replaceAll('-','').slice(0,16);testOrders.set(confirmed,{id:confirmed,created:new Date().toISOString(),quote:latest.priced,customer_phone:contact.number,contact_source:contact.source});output={saved:true,id:confirmed,live_fulfillment:false};}goodbye='Perfect, thank you for calling Shovel Pizza! Have a great day!';}
           else if(item.name===endTool.name){if(args.caller_finished!==true||userTurn<1)throw Error('Wait for the caller to explicitly end or cancel the call.');latest=null;output={ending:true,order_saved:!!confirmed};goodbye='Thank you for calling Shovel Pizza! Have a great day!';}
           else throw Error('Unknown action.');
         } catch (error) {
@@ -327,7 +364,7 @@ async function start() {
 
   http.createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/health') return res.writeHead(200).end('ok');
-    if (req.method === 'GET' && req.url === '/version') return res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'}).end('phone-hours-hangup-2026-12-28-v3');
+    if (req.method === 'GET' && req.url === '/version') return res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'}).end('phone-callback-2026-12-28-v4');
     if(req.method==='GET'&&req.url==='/test-orders'){if(!authorizedBridge(req))return res.writeHead(403,{'Cache-Control':'no-store'}).end();prune();return res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify({orders:[...testOrders.values()]}));}
     if (req.method !== 'POST' || req.url !== '/webhook') return res.writeHead(404).end();
     let event;
@@ -348,7 +385,7 @@ async function start() {
     try {
       if (!calls.has(callId)) {
         if (calls.size >= 1000) return res.writeHead(503).end();
-        const attempt = accept(callId).catch(error => {
+        const attempt = accept(callId,event.data.sip_headers).catch(error => {
           calls.delete(callId);
           throw error;
         });
@@ -367,3 +404,4 @@ async function start() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   start().catch(error => { console.error(error.message); process.exitCode = 1; });
 }
+
